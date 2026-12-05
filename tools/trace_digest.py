@@ -34,7 +34,8 @@ RAMP = "._:-=+*#%@"
 INTERVAL_IDENTITY_STRINGS = ("commit", *CONTEXT, *OPTIONAL_STRINGS)
 INTERVAL_IDENTITY_KEYS = (*INTERVAL_IDENTITY_STRINGS, *OPTIONAL_INTEGERS, "dirty", "env")
 TRANSFER_REASONS = ("buffer_upload", "input_mirror", "resident_mirror", "resident_mirror_readback", "staging_copy_in",
-                    "staging_copy_back", "buffer_write_back", "storage_image_write_back", "detile_upload", "host_import_bound")
+                    "staging_copy_back", "buffer_write_back", "storage_image_write_back", "detile_upload", "host_import_bound",
+                    "draw_input", "draw_input_mirror", "color_target_upload", "color_target_write_back", "present_upload")
 MIB = 1024 * 1024
 COUNTER_MAX = 2 ** 64 - 1
 
