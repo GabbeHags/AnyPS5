@@ -4838,7 +4838,7 @@ void Recorder::publishSettleState() const {
     table->read = same ? previous->read : context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR");
     std::size_t reuse = 0;
     const auto add = [&](const Batch& batch) {
-        if (batch.serial == 0 || batch.cpuWork == nullptr || batch.writes.empty()) return;
+        if (batch.serial == 0 || batch.writes.empty()) return;
         if (same) {
             while (reuse < previous->batches.size() && previous->batches[reuse]->serial < batch.serial) ++reuse;
             if (reuse < previous->batches.size() && previous->batches[reuse]->serial == batch.serial && previous->batches[reuse]->notes == batch.writes.size()) {
@@ -4846,7 +4846,7 @@ void Recorder::publishSettleState() const {
                 return;
             }
         }
-        table->batches.push_back(SubmittedRecord(batch.serial, batch.writes, batch.cpuWork));
+        table->batches.push_back(SubmittedRecord(batch.serial, batch.writes, batch.cpuWork != nullptr ? batch.cpuWork : std::make_shared<std::atomic<bool>>(true)));
     };
     std::vector<const Batch*> batches;
     batches.reserve(inFlight.size() + finishing.size());
