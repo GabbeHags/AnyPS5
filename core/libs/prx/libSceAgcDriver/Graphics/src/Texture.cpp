@@ -19,6 +19,9 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
@@ -6071,11 +6074,20 @@ bool SharesTrapBlocks(const StorageTexture* other) {
 
 void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
     const auto bytes = static_cast<std::size_t>(end - begin);
+    const bool demand = LabelDemand::Owns(begin, end);
+    std::optional<PerformanceTrace::SubmitCauseScope> cause;
+    std::optional<PerformanceTimer> timing;
+    if (demand) {
+        if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("read traps");
+        cause.emplace(SubmitCause::LabelRead);
+        timing.emplace("LabelDemand.Resolve");
+    }
     GuestMemory::FlushGpuWrites(begin, bytes);
     while (LabelTrapResolveWaits(begin, bytes)) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
         GuestMemory::FlushGpuWrites(begin, bytes);
     }
+    if (demand) LabelDemand::Resolved(begin, end);
 }
 
 bool LabelTrapsEnabled() {
@@ -6097,6 +6109,14 @@ void waitForIdlePublish(const char* reason) {
     }
 }
 
+}
+
+bool LabelReadTrapsReady() {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    return LabelTrapsEnabled();
+#else
+    return false;
+#endif
 }
 
 namespace {
