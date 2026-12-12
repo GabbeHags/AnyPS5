@@ -19,6 +19,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
@@ -6070,6 +6071,10 @@ bool SharesTrapBlocks(const StorageTexture* other) {
 #endif
 
 void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
+    if (LabelDemand::Owns(begin, end)) {
+        LabelDemand::Resolve(begin, end);
+        return;
+    }
     const auto bytes = static_cast<std::size_t>(end - begin);
     GuestMemory::FlushGpuWrites(begin, bytes);
     while (LabelTrapResolveWaits(begin, bytes)) {
@@ -6097,6 +6102,14 @@ void waitForIdlePublish(const char* reason) {
     }
 }
 
+}
+
+bool LabelReadTrapsReady() {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    return LabelTrapsEnabled();
+#else
+    return false;
+#endif
 }
 
 namespace {
