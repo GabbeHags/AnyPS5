@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ReadbackRings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
@@ -10266,6 +10267,7 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
                     }
                 }
             }
+            if (keep) ReadbackRings::StillTrapped(shadow->begin, shadow->end, StorageTexture::FlipSerial());
             if (claimed || recheck) {
                 const auto generation = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
                 keep = trap(shadow->begin, bytes);
