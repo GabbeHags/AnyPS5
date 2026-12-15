@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ReadbackRings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -307,9 +308,29 @@ public:
         GuestAllocations::Mutation().Add(view, bytes, true, true, true);
         return reinterpret_cast<std::uintptr_t>(view);
     }
+    std::uint64_t MapApartViews(std::size_t count) {
+        Require(section != nullptr, "resident staging: only a shared region takes more views");
+        for (std::size_t index = 0; index < count; ++index) {
+            auto* apart = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes + BlockBytes, BlockBytes));
+            Require(apart != nullptr, "resident staging: cannot allocate one more guest view");
+            GuestArena::GuestArenaMap_nid_postfix(apart, bytes, section, 0, PAGE_READWRITE);
+            GuestAllocations::Mutation().Add(apart, bytes, true, true, true);
+            apartViews.push_back(apart);
+        }
+        return reinterpret_cast<std::uintptr_t>(apartViews.back());
+    }
+    void UnmapApartViews() {
+        for (auto* apart : apartViews) {
+            GuestAllocations::Mutation().Remove(apart);
+            GuestArena::GuestArenaReset_nid_postfix(apart, bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(apart, bytes + BlockBytes);
+        }
+        apartViews.clear();
+    }
 #endif
     ~Region() {
 #ifdef _WIN32
+        UnmapApartViews();
         if (view != nullptr) {
             GuestAllocations::Mutation().Remove(view);
             GuestArena::GuestArenaReset_nid_postfix(view, bytes);
@@ -355,6 +376,7 @@ private:
 #ifdef _WIN32
     HANDLE section = nullptr;
     std::uint8_t* view = nullptr;
+    std::vector<std::uint8_t*> apartViews;
 #endif
 };
 
@@ -558,6 +580,96 @@ std::string CpuReadsBetweenSubmits(const Scene& scene) {
     const auto counts = delta.Now();
     return Join({TargetMismatches(scene.targetA), TargetMismatches(scene.targetB), SwitchOffChecks(scene, counts), NothingLeftOwed()});
 }
+
+std::string CpuReadsAfterEveryLabel(const Scene& scene) {
+    if (!scene.resident || !scene.traps || !scene.CountsChecked()) return {};
+    namespace ReadbackRings = AgcDriver::Graphics::ReadbackRings;
+    struct Restore {
+        bool rings = RuntimeSwitches::Set(RuntimeSwitch::ReadbackRings);
+        ~Restore() {
+            ReadbackRings::ResetForTests();
+            ReadbackRings::SetProbeIntervalForTests(0);
+            RuntimeSwitches::Assign(RuntimeSwitch::ReadbackRings, rings);
+        }
+    } restore;
+    RuntimeSwitches::Assign(RuntimeSwitch::ReadbackRings, true);
+    ReadbackRings::ResetForTests();
+    ReadbackRings::SetProbeIntervalForTests(1000);
+    constexpr int Trapped = 3;
+    constexpr int Frames = 6;
+    std::string failure;
+    std::uint64_t eagerResolves = 0;
+    for (int frame = 0; frame < Frames && failure.empty(); ++frame) {
+        scene.Reset();
+        const bool marked = frame % 2 == 1;
+        const Delta delta;
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, scene.targetA.Address(), scene.nodes.Address(), marked ? MarkedStorePixelCode.data() : StorePixelCode.data());
+        failure = scene.Wait(commands);
+        const auto afterLabel = delta.Now();
+        const auto when = "frame " + std::to_string(frame) + ": ";
+        if (failure.empty() && frame < Trapped && (afterLabel.trapped != 1 || afterLabel.landedLabel != 0 || afterLabel.owed != 1)) failure = when + "the label did not keep the owed shadow behind a read trap before the promotion: " + Describe(afterLabel);
+        if (failure.empty() && frame >= Trapped && (afterLabel.trapped != 0 || afterLabel.landedLabel != 1 || afterLabel.owed != 0)) failure = when + "the label did not copy the promoted shadow back: " + Describe(afterLabel);
+        const auto resolvesBeforeRead = ReadbackRings::Counts().resolves;
+        if (failure.empty()) failure = NodeMismatches(scene.nodes, !marked, marked);
+        if (frame >= Trapped) eagerResolves += ReadbackRings::Counts().resolves - resolvesBeforeRead;
+        if (!failure.empty() && failure.rfind("frame ", 0) != 0) failure = when + failure;
+    }
+    const auto counts = ReadbackRings::Counts();
+    if (failure.empty() && counts.promoted == 0) failure = "no range was promoted, though the CPU read the owed shadow after every label";
+    if (failure.empty() && eagerResolves != 0) failure = "reads of the promoted shadow still resolved " + std::to_string(eagerResolves) + " read traps";
+    scene.Release();
+    return Join({failure, NothingLeftOwed()});
+}
+
+#ifdef _WIN32
+std::string ProbeOutlivesOtherTrapRelease(const Scene& scene) {
+    if (!scene.resident || !scene.traps || !scene.CountsChecked()) return {};
+    namespace ReadbackRings = AgcDriver::Graphics::ReadbackRings;
+    struct Restore {
+        bool rings = RuntimeSwitches::Set(RuntimeSwitch::ReadbackRings);
+        ~Restore() {
+            ReadbackRings::ResetForTests();
+            ReadbackRings::SetProbeIntervalForTests(0);
+            RuntimeSwitches::Assign(RuntimeSwitch::ReadbackRings, rings);
+        }
+    } restore;
+    RuntimeSwitches::Assign(RuntimeSwitch::ReadbackRings, true);
+    ReadbackRings::ResetForTests();
+    ReadbackRings::SetProbeIntervalForTests(1);
+    constexpr int Trapped = 3;
+    std::string failure;
+    for (int frame = 0; frame <= Trapped + 1 && failure.empty(); ++frame) {
+        scene.Reset();
+        const Delta delta;
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+        failure = scene.Wait(commands);
+        const auto afterLabel = delta.Now();
+        const auto when = "frame " + std::to_string(frame) + ": ";
+        const bool trapped = frame != Trapped;
+        if (failure.empty() && trapped && (afterLabel.trapped != 1 || afterLabel.landedLabel != 0 || afterLabel.owed != 1)) failure = when + "the label did not keep the owed shadow behind a read trap: " + Describe(afterLabel);
+        if (failure.empty() && !trapped && (afterLabel.trapped != 0 || afterLabel.landedLabel != 1 || afterLabel.owed != 0)) failure = when + "the label did not copy the promoted shadow back: " + Describe(afterLabel);
+        if (failure.empty() && frame <= Trapped) failure = NodeMismatches(scene.nodes, true, false);
+        if (!failure.empty() && failure.rfind("frame ", 0) != 0) failure = when + failure;
+    }
+    if (failure.empty() && ReadbackRings::Counts().probes != 1) failure = "the probe of the promoted shadow was not due after one copy-back";
+    if (failure.empty()) {
+        const auto other = static_cast<std::uintptr_t>(scene.fills.Address());
+        if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(other, scene.fills.bytes)) failure = "cannot trap reads of an unrelated region";
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(other, scene.fills.bytes);
+    }
+    if (failure.empty()) {
+        AgcDriver::Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        const auto counts = ReadbackRings::Counts();
+        if (counts.demoted != 0) failure = "a label after another read trap was released demoted the promoted shadow whose probe trap was still in place";
+    }
+    if (failure.empty()) failure = NodeMismatches(scene.nodes, true, false);
+    if (failure.empty() && ReadbackRings::Counts().demoted != 0) failure = "a timely read of the probe demoted the promoted shadow";
+    scene.Release();
+    return Join({failure, NothingLeftOwed()});
+}
+#endif
 
 std::string CpuStoresBetweenSubmits(const Scene& scene) {
     scene.Reset();
@@ -884,6 +996,32 @@ std::string LaterViewSeesOwedBytes(const Scene& scene) {
     return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
 }
 
+std::string UnlistableViewSeesOwedBytes(const Scene& scene) {
+    if (scene.shared == nullptr) return {};
+    auto& shared = *scene.shared;
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), shared.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    const auto view = shared.MapApartViews(32);
+    AgcDriver::GuestMemory::FlushGpuWrites(view, shared.bytes);
+    const auto viewed = delta.Now();
+    auto failure = NodeMismatchesAt(view, true, false);
+    if (!failure.empty()) failure = "read through a view past the view list's capacity: " + failure;
+    if (failure.empty() && scene.CountsChecked()) {
+        if (idle.owed != 1 || idle.landed != 0) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+        else if (viewed.landedAccess != 1 || viewed.owed != 0) failure = "the access through a view the list could not hold did not copy the owed shadow back: " + Describe(viewed);
+    }
+    shared.UnmapApartViews();
+    AgcDriver::GuestMemory::FlushGpuWrites(shared.Address(), shared.bytes);
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
 std::string OtherViewWaitsForCopyBack(const Scene& scene) {
     if (scene.shared == nullptr) return {};
     auto& shared = *scene.shared;
@@ -936,6 +1074,12 @@ std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
         static_cast<void>(StorageTexture::FlushPending(scene.nodes.Address(), scene.nodes.bytes, nullptr, "test unscoped flush"));
         const auto unscoped = delta.Now();
         if (failure.empty() && scene.CountsChecked() && (unscoped.owed != 1 || unscoped.landed != 0 || unscoped.lost != 0)) failure = "a flush while another device's recorder was active dropped the driver's owed shadow: " + Describe(unscoped);
+    }
+    if (AgcDriver::Graphics::Recorder::Active() == nullptr) {
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(scene.nodes.Address(), scene.nodes.bytes, nullptr, "test flush without a recorder"));
+        AgcDriver::Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        const auto orphaned = delta.Now();
+        if (failure.empty() && scene.CountsChecked() && (orphaned.owed != 1 || orphaned.landed != 0 || orphaned.lost != 0)) failure = "a flush and a label with no active recorder dropped the driver's owed shadow: " + Describe(orphaned);
     }
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
@@ -998,6 +1142,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"an address-based dispatch reading a range after a CPU store into it", AddressReadAfterCpuStore},
         {"a plain CPU read right after a device wait", ReadAfterDeviceWait},
         {"a CPU read between two submits", CpuReadsBetweenSubmits},
+        {"a CPU read after every label", CpuReadsAfterEveryLabel},
         {"a CPU store between two submits", CpuStoresBetweenSubmits},
         {"a flush for the CPU between two submits", FlushHookBetweenSubmits},
         {"a fill packet over a range a draw stored to", FillOverOwedRange},
@@ -1008,6 +1153,8 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
 #ifdef _WIN32
         {"a CPU access through a guest view mapped after a draw stored", LaterViewSeesOwedBytes},
         {"a CPU access through a second view while the copy-back is in flight", OtherViewWaitsForCopyBack},
+        {"a CPU access through a view past the view list's capacity", UnlistableViewSeesOwedBytes},
+        {"a resident probe while another read trap is released", ProbeOutlivesOtherTrapRelease},
 #endif
         {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
     };

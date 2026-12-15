@@ -53,6 +53,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_BINDLESS_KEEP_RECENT",
     "APS5_SPLIT_WAVE_GROUPS",
     "APS5_RESIDENT_STAGING",
+    "APS5_READBACK_RINGS",
 };
 
 struct SwitchValues {
@@ -98,6 +99,11 @@ struct SwitchValues {
 #else
             false,
 #endif
+#ifdef _WIN32
+            std::getenv("APS5_READBACK_RINGS") != nullptr,
+#else
+            false,
+#endif
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }
@@ -137,7 +143,7 @@ std::vector<RuntimeSwitch> ParseSwitchList(std::string_view list, std::string_vi
         const auto found = RuntimeSwitches::Find(name);
         if (!found.has_value()) throw std::invalid_argument("APS5_AB: " + std::string(name) + " cannot change while the title runs; switches the A/B can change: " + FlippableList());
 #ifndef _WIN32
-        if (*found == RuntimeSwitch::ResidentStaging) throw std::invalid_argument("APS5_AB: " + std::string(name) + " is read on Windows only");
+        if (*found == RuntimeSwitch::ResidentStaging || *found == RuntimeSwitch::ReadbackRings) throw std::invalid_argument("APS5_AB: " + std::string(name) + " is read on Windows only");
 #endif
         if (std::find(switches.begin(), switches.end(), *found) != switches.end()) throw std::invalid_argument("APS5_AB: " + std::string(name) + " is listed twice");
         switches.push_back(*found);
