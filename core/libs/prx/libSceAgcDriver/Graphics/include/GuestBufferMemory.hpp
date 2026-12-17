@@ -268,6 +268,24 @@ HostImportsProof HostImportsIdentity(const Context& context);
 std::uint64_t RetiredImportSerial();
 void SetDeviceLocalFullForTests(bool full);
 std::uint64_t StagingShadowsRefused();
+enum class ResidentLand : std::uint8_t { Access, Label, Refused, Evicted, Retired, Unstaged };
+bool ResidentShadowsOverlap(std::uint64_t address, std::size_t bytes);
+bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes);
+bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait = false, VkDevice device = VK_NULL_HANDLE);
+void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_t bytes), VkDevice device = VK_NULL_HANDLE);
+void SetResidentShadowCapForTests(std::size_t entries);
+
+class ResidentJoinScope {
+public:
+    explicit ResidentJoinScope(std::vector<std::pair<std::uint64_t, std::uint64_t>> keys);
+    ~ResidentJoinScope();
+    ResidentJoinScope(const ResidentJoinScope&) = delete;
+    ResidentJoinScope& operator=(const ResidentJoinScope&) = delete;
+
+private:
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> keys;
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>>* previous;
+};
 std::uint64_t ChangedCopySnapshotBytes();
 std::uint64_t ChangedCopySnapshotsMade();
 
@@ -374,6 +392,14 @@ void ClearSnapshotCopies(VkDevice device);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
+void ClearResidentRanges(VkDevice device);
+struct ResidentStatistics {
+    std::size_t resident = 0;
+    std::uint64_t promoted = 0, bound = 0, skipped = 0, copied = 0, invalidated = 0;
+};
+ResidentStatistics ResidentCounts();
+using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
+void SetResidentCopyHookForTests(ResidentCopyHook hook);
 
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;
@@ -439,6 +465,10 @@ public:
     // guest memory by that copy alone. Call before Upload.
     void AllowDeviceStaging() { stagingAllowed = true; }
     void AllowPassStaging() { passStaging = true; }
+    void AllowResidentStaging() {
+        passStaging = true;
+        residentOnly = true;
+    }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
     std::vector<const ImageMirror*> HeldMirrors() const;
@@ -448,6 +478,7 @@ public:
     void AllowAddressStores() { addressStores = true; }
     void AllowShadowOverlay() { shadowOverlayAllowed = true; }
     bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
+    bool HasResidentOverlays() const { return residentOverlays; }
     void FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const;
     void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation = 0, bool complete = true);
     struct StoreSpan {
@@ -506,7 +537,7 @@ public:
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
-    void MarkDirectWrites() const;
+    void MarkDirectWrites(const Recorder& recorder) const;
     // Records, into the recorder's open batch, the copy of every written sub-range of a region the
     // GPU copied out of a host import (see Region::gpuCopy) back into the import: what the shader
     // wrote lands in guest memory by the GPU, ordered after the recorded work, so the region needs
@@ -516,12 +547,23 @@ public:
     // never calls it (a synchronous draw) stores the staging bytes from the CPU in WriteBack.
     void RecordCopyBacks(Recorder& recorder);
     void DeferCopyBacks(Recorder& recorder);
-    void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {});
+    void NotePassShadows(const Recorder& recorder);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> StagedJoinKeys() const;
+    void LandResidentUses() const;
     struct PassStagingCounts {
         std::uint64_t joined = 0;
         std::uint64_t deferred = 0;
         std::uint64_t landed = 0;
         std::uint64_t shared = 0;
+        std::uint64_t owed = 0;
+        std::uint64_t landedAccess = 0;
+        std::uint64_t landedLabel = 0;
+        std::uint64_t landedRefused = 0;
+        std::uint64_t landedEvicted = 0;
+        std::uint64_t landedRetired = 0;
+        std::uint64_t landedUnstaged = 0;
+        std::uint64_t trapped = 0;
+        std::uint64_t lost = 0;
     };
     static PassStagingCounts PassStagingTotals();
     bool HasGpuCopies() const {
@@ -643,9 +685,11 @@ private:
         // The device refused the shadow (memory or allocations exhausted): the region takes the
         // path it would take without staging, in both upload stages.
         bool unstaged = false;
+        bool resident = false;
         bool overlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
+        bool sharedEligible = false;
         std::shared_ptr<void> passShadow;
     };
 
@@ -701,9 +745,12 @@ private:
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
-    void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    void recordGpuCopies(std::span<Region* const> requested, bool addressable);
     void addAddressStoreSpans();
-    bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
+    std::vector<Region*> joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
+    bool sharedStagingOn() const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> residentJoinKeys(bool addressable) const;
+    void landUnjoinedResidents(std::span<const std::pair<std::uint64_t, std::uint64_t>> keys) const;
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
     void takeHeapReferences();
     void recordHeapReferences();
@@ -714,11 +761,13 @@ private:
     Context context;
     bool stagingAllowed = false;
     bool passStaging = false;
+    bool residentOnly = false;
     bool addressStaging = true;
     bool adjustedRegions = false;
     bool addressStores = false;
     bool shadowOverlayAllowed = false;
     std::vector<ShadowBdaOverlay> shadowOverlays;
+    bool residentOverlays = false;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
     std::vector<StorePage> storePageEntries;

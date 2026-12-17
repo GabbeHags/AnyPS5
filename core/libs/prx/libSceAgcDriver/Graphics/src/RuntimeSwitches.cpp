@@ -47,10 +47,12 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PENDING_WRITE_BLOCKS",
     "APS5_VERIFY_PENDING_WRITE_BLOCKS",
     "APS5_NO_SNAPSHOT_DIGEST",
+    "APS5_NO_RESIDENT_RANGES",
     "APS5_NO_HASHED_RECORD_INDICES",
     "APS5_WINDOW_SELECTS",
     "APS5_BINDLESS_KEEP_RECENT",
     "APS5_SPLIT_WAVE_GROUPS",
+    "APS5_RESIDENT_STAGING",
 };
 
 struct SwitchValues {
@@ -86,10 +88,16 @@ struct SwitchValues {
             std::getenv("APS5_NO_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_VERIFY_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_NO_SNAPSHOT_DIGEST") != nullptr,
+            std::getenv("APS5_NO_RESIDENT_RANGES") != nullptr,
             std::getenv("APS5_NO_HASHED_RECORD_INDICES") != nullptr,
             std::getenv("APS5_WINDOW_SELECTS") != nullptr,
             std::getenv("APS5_BINDLESS_KEEP_RECENT") != nullptr,
             std::getenv("APS5_SPLIT_WAVE_GROUPS") != nullptr,
+#ifdef _WIN32
+            std::getenv("APS5_RESIDENT_STAGING") != nullptr,
+#else
+            false,
+#endif
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }
@@ -128,6 +136,9 @@ std::vector<RuntimeSwitch> ParseSwitchList(std::string_view list, std::string_vi
         if (name.empty()) throw std::invalid_argument("APS5_AB: an empty switch name in '" + std::string(ab) + "'");
         const auto found = RuntimeSwitches::Find(name);
         if (!found.has_value()) throw std::invalid_argument("APS5_AB: " + std::string(name) + " cannot change while the title runs; switches the A/B can change: " + FlippableList());
+#ifndef _WIN32
+        if (*found == RuntimeSwitch::ResidentStaging) throw std::invalid_argument("APS5_AB: " + std::string(name) + " is read on Windows only");
+#endif
         if (std::find(switches.begin(), switches.end(), *found) != switches.end()) throw std::invalid_argument("APS5_AB: " + std::string(name) + " is listed twice");
         switches.push_back(*found);
         if (plus == std::string_view::npos) break;

@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
@@ -741,7 +742,7 @@ struct ClearAccessesTag {};
 using ClearAccesses = HostThreadSlot<std::uint64_t, ClearAccessesTag>;
 
 bool ClearAccess(std::uint64_t address, std::size_t bytes) {
-    return StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes) && !ThreadSnapshotOverlaps(address, bytes);
+    return StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes) && !ResidentShadowsOverlap(address, bytes) && !ThreadSnapshotOverlaps(address, bytes);
 }
 
 // Whether one merged range of the snapshot contains [address, end) entirely.
@@ -1180,6 +1181,7 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
     // rest of this one's, and this queue's queued label follows every batch of its own in flight
     // anyway, so the write-back landing first is the order the hardware gives.
     static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
+    if (drawRecorder == nullptr) static_cast<void>(LandResidentShadows(address, bytes, ResidentLand::Access, true));
     if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress())) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return true;
@@ -5685,6 +5687,10 @@ void Recorder::FlushDeferredReleases() {
     ReleaseDeferredKeeps();
 }
 
+void Recorder::ReleaseFinishedKeeps() {
+    DestroyDeferred(TakeDeferred(), false);
+}
+
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
     if (bytes == 0) return;
     if (validationFailure != nullptr) DrainValidationFailure();
@@ -6024,6 +6030,17 @@ bool Recorder::Reap() {
         holdCounters.reapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
     return inFlight.empty();
+}
+
+std::exception_ptr Recorder::ReapForSubmission() {
+    Reap();
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    try {
+        storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
 }
 
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {
