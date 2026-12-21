@@ -3715,7 +3715,6 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> so
 }
 
 static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool complete, std::uint64_t* order = nullptr) {
-    noteWriter(WriterSource::Gpu, address, bytes);
     const OpenStore openStore{address, bytes, true};
     auto& tracker = Tracker();
     auto lock = lockTracker(tracker);
@@ -3724,6 +3723,7 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
     if (bytes == 0) return 0;
     ++tracker.generation;
     if (!tracker.watched || !tracker.covers(address, bytes)) {
+        noteWriter(WriterSource::Gpu, address, bytes);
         tracker.noteUnstampedStore(address, address + bytes);
         if (tracker.watched) tracker.stampWatchedPart(address, address + bytes, tracker.generation, complete);
         if (order != nullptr) *order = tracker.generation.load(std::memory_order_relaxed);
@@ -3745,12 +3745,14 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
             }
             ++tracker.generation;
             unwatchLocked(tracker, blockFirst, static_cast<std::size_t>(blockStop - blockFirst));
+            noteWriter(WriterSource::Gpu, address, bytes);
             tracker.noteUnstampedStore(address, address + bytes);
             if (order != nullptr) *order = tracker.generation.load(std::memory_order_relaxed);
             return 0;
         }
         if (runs.stamped != 0) ++tracker.generation;
     }
+    noteWriter(WriterSource::Gpu, address, bytes);
     const auto first = tracker.blockOf(address);
     const auto last = tracker.blockOf(address + bytes - 1);
     for (auto block = first; block <= last; ++block) {
