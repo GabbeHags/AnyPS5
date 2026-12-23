@@ -7056,6 +7056,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (batch->writeBackCompletionCount != 0) SubtractCount(writeBackCompletions, batch->writeBackCompletionCount);
     if (batch->validationCount != 0) SubtractCount(validationCompletions, batch->validationCount);
     if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    if (batch->transferSignal != 0 && !transferIdle(waitTransfer(batch->transferSignal, "upload"))) strandedKept.push_back(std::move(batch->kept));
     release(*batch);
     try {
         publishPendingWrites();
