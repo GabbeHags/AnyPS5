@@ -6249,7 +6249,14 @@ void Recorder::Submit() {
     inFlight.push_back(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
     if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
-    if (auto& submitted = *inFlight.back(); submitted.copyBackCommands != VK_NULL_HANDLE) submitCopyBack(submitted);
+    if (auto& submitted = *inFlight.back(); submitted.copyBackCommands != VK_NULL_HANDLE) {
+        try {
+            submitCopyBack(submitted);
+        } catch (...) {
+            if (!validationFailure) validationFailure = std::current_exception();
+            throw;
+        }
+    }
 }
 
 std::uint64_t Recorder::SubmitAndEpoch() {
