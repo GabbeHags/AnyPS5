@@ -43,6 +43,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/HeadsetQueue.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ReadbackRings.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #ifdef _WIN32
 #include "prx/libc/include/GuestArena.hpp"
@@ -6762,6 +6763,7 @@ void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
         LabelDemand::Resolve(begin, end);
         return;
     }
+    ReadbackRings::Hit(begin, end, StorageTexture::FlipSerial(), !GuestWriteWatch::GuestWriteWatchReadTrapResolvingWrite_nid_postfix());
     const auto bytes = static_cast<std::size_t>(end - begin);
     GuestMemory::FlushGpuWrites(begin, bytes);
     while (LabelTrapResolveWaits(begin, bytes)) {
@@ -7635,7 +7637,7 @@ std::size_t StorageTexture::StoreSmallPending(const char* reason) {
 }
 
 #if defined(__APPLE__) || defined(_WIN32)
-bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
+bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture, bool* eager) {
     auto& pending = Pending();
     const auto page = TrapShareBytes;
     const auto first = texture->descriptor.baseAddress & ~(page - 1);
@@ -7645,8 +7647,16 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     if (std::any_of(pending.textures.begin(), pending.textures.end(), sharesStored) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares) || ResidentTrapsShareBlocks(first, span)) return false;
     const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
-    if (!texture->readTrapped.load(std::memory_order_acquire) && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
-    if (!TrapTextureReads(address, bytes)) return false;
+    const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
+    if (!trapped && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
+    if (ReadbackRings::AtLabel(address, address + bytes, trapped, FlipSerial()) == ReadbackRings::Decision::Store) {
+        if (eager != nullptr) *eager = true;
+        return false;
+    }
+    if (!TrapTextureReads(address, bytes)) {
+        ReadbackRings::Disarm(address, address + bytes);
+        return false;
+    }
     texture->readTrapped.store(true, std::memory_order_release);
     return true;
 }
@@ -7663,7 +7673,11 @@ bool StorageTexture::trapResidentReads(std::uint64_t address, std::size_t bytes)
         if (std::any_of(pending.textures.begin(), pending.textures.end(), shares) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares)) return false;
     }
     if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes)) return false;
-    return TrapTextureReads(address, bytes);
+    const bool held = ReadbackRings::Enabled() && GuestWriteWatch::GuestWriteWatchHoldsReadTrap_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+    if (ReadbackRings::AtLabel(address, address + bytes, held, FlipSerial()) == ReadbackRings::Decision::Store) return false;
+    if (TrapTextureReads(address, bytes)) return true;
+    ReadbackRings::Disarm(address, address + bytes);
+    return false;
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
@@ -7671,7 +7685,42 @@ bool StorageTexture::trapResidentReads(std::uint64_t address, std::size_t bytes)
 #endif
 }
 
+std::size_t StorageTexture::storeEagerOrTrap(const std::vector<std::pair<std::uint64_t, std::size_t>>& eager, const char* reason) {
+    std::size_t stored = 0;
+    for (const auto& [address, bytes] : eager) {
+        const auto end = address + bytes;
+        auto& pending = Pending();
+        const auto same = [&](const StorageTexture* texture) { return texture->descriptor.baseAddress == address && texture->guestBytes == bytes; };
+        std::shared_ptr<StorageTexture> image;
+        {
+            std::lock_guard lock(pending.mutex);
+            if (const auto found = std::find_if(pending.textures.begin(), pending.textures.end(), same); found != pending.textures.end()) image = (*found)->weak_from_this().lock();
+        }
+        const auto before = image != nullptr ? image->writeBacksRecorded.load(std::memory_order_acquire) : 0;
+        static_cast<void>(FlushPending(address, bytes, nullptr, reason));
+        if (image == nullptr) continue;
+        if (image->writeBacksRecorded.load(std::memory_order_acquire) != before) {
+            ReadbackRings::Stored(address, end);
+            ++stored;
+            continue;
+        }
+        std::lock_guard lock(pending.mutex);
+        const auto left = std::find_if(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture == image.get() && texture->pendingUnitInside(address, bytes); });
+        if (left == pending.textures.end()) continue;
+        const auto generation = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+        if (TrapTextureReads(address, bytes)) {
+            (*left)->readTrapped.store(true, std::memory_order_release);
+            (*left)->readTrapGeneration = generation;
+            ReadbackRings::Rearm(address, end, FlipSerial());
+            continue;
+        }
+        ReadbackRings::Disarm(address, end);
+    }
+    return stored;
+}
+
 void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device, bool completionLabel) {
+    ReadbackRings::ReportProfile();
 #ifdef _WIN32
     SettleResidentShadowsAtLabel(LabelTrapsEnabled() ? &StorageTexture::trapResidentReads : nullptr, device);
 #else
@@ -7686,6 +7735,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         ~OrderedScope() { GpuOrderedFlush() = previous; }
     } ordered{gpuOrdered};
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
+    std::vector<std::pair<std::uint64_t, std::size_t>> eagerRanges;
     struct TiledReadback {
         std::uint64_t address;
         std::size_t bytes;
@@ -7775,10 +7825,24 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             if (trap) {
                 const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
                 const bool blocks = blocksImport(texture);
-                if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) continue;
-                if (!blocks && !sharesPage(texture) && !ResidentTrapsShareBlocks(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) {
-                    texture->readTrapped.store(true, std::memory_order_release);
-                    texture->readTrapGeneration = generation;
+                const auto begin = texture->descriptor.baseAddress;
+                const auto end = begin + texture->guestBytes;
+                if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) {
+                    ReadbackRings::StillTrapped(begin, end, FlipSerial());
+                    continue;
+                }
+                const bool eligible = !blocks && !sharesPage(texture) && !ResidentTrapsShareBlocks(begin, static_cast<std::size_t>(texture->guestBytes)) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(texture->guestBytes))));
+                const bool eager = eligible && ReadbackRings::AtLabel(begin, end, trapped, FlipSerial()) == ReadbackRings::Decision::Store;
+                if (eligible && !eager) {
+                    if (TrapTextureReads(begin, static_cast<std::size_t>(texture->guestBytes))) {
+                        texture->readTrapped.store(true, std::memory_order_release);
+                        texture->readTrapGeneration = generation;
+                        continue;
+                    }
+                    ReadbackRings::Disarm(begin, end);
+                }
+                if (eager) {
+                    eagerRanges.emplace_back(begin, static_cast<std::size_t>(texture->guestBytes));
                     continue;
                 }
                 if (trapped) settled = false;
@@ -7804,6 +7868,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
+    static_cast<void>(storeEagerOrTrap(eagerRanges, reason));
     const auto rearmRefused = [device](std::uint64_t address, std::size_t bytes) {
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
@@ -7841,6 +7906,7 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
     }
     std::vector<std::shared_ptr<StorageTexture>> linear;
 #endif
+    std::vector<std::pair<std::uint64_t, std::size_t>> eager;
     {
         std::lock_guard lock(pending.mutex);
         for (const auto& entry : pending.drawn) {
@@ -7871,8 +7937,9 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
         std::lock_guard lock(pending.mutex);
         for (const auto& texture : linear) {
             if (!texture->dirty || std::none_of(pending.drawn.begin(), pending.drawn.end(), [&](const auto& entry) { return entry.texture == texture.get(); })) continue;
-            if (trapReadsAtLabel(texture.get())) continue;
-            ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
+            bool eagerStore = false;
+            if (trapReadsAtLabel(texture.get(), &eagerStore)) continue;
+            (eagerStore ? eager : ranges).emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
         }
     }
 #endif
@@ -7880,7 +7947,7 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
     for (const auto& [address, bytes] : ranges) {
         if (FlushPending(address, bytes, nullptr, reason)) ++stored;
     }
-    return stored;
+    return stored + storeEagerOrTrap(eager, reason);
 }
 
 std::size_t StorageTexture::StoreDrawnLinearTouching(const char* reason, const std::function<bool(std::uint64_t, std::uint64_t)>& touches, bool all) {
@@ -10669,6 +10736,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         return;
     }
     if (storeFailureForTest.exchange(false, std::memory_order_acq_rel)) throw std::runtime_error("StorageTexture::storeLayers: injected failure for a test");
+    writeBacksRecorded.fetch_add(1, std::memory_order_acq_rel);
     if (const auto* import = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({import, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
     else segments = importSegments();
     const bool intoShadow = blockUnits && guestBytes > SmallStoreBytes && UnitShadowEnabled();
