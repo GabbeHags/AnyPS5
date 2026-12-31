@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Guest memory read lifetime
+
+- [Resident range proof](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (`singleGuestView`, `copyInCurrent`) - a promoted range, and a pass or resident staging shadow, skips its copy-in only while the range is its own single guest view: the alias listing succeeded and names only the range. `copyInCurrent` proves "unchanged" from that one view (its write-watch generation or host shadow, and the pending writer at its own address), so a write through a second mapping is invisible to it, and only the alias stamp (moved by every link, unlink and watch registration) catches a view mapped later. A range the write watch does not cover is promoted with a weaker proof: the listing cannot enumerate links there, and correctness rests on the recorder noting every write it issues (`agc_resident_pending_writer` forces a copy-in behind a foreign GPU fill in that mode). Promotion heat saturates at `ResidentPromoteAfter` and is cleared with every 10 s report.

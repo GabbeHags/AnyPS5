@@ -1,11 +1,14 @@
 #include "prx/libSceFios2/include/Api.hpp"
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include <algorithm>
 #include <cstring>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -69,9 +72,24 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosDH* outDH, const char* pat
         }
         auto directory = std::make_shared<Fios::DirectoryHandle>();
         directory->path = target;
-        if (const std::int32_t error = ListNames(resolved, directory->names)) {
-            completion.error = error;
-            return;
+        const bool archiveDirectory = Fios::ArchiveListDirectory(resolved, directory->names);
+        std::vector<std::string> hostNames;
+        if (const std::int32_t error = ListNames(resolved, hostNames)) {
+            if (!archiveDirectory) {
+                completion.error = error;
+                return;
+            }
+        } else if (directory->names.empty()) {
+            directory->names = std::move(hostNames);
+        } else {
+            std::unordered_set<std::string> seen(directory->names.begin(), directory->names.end());
+            for (const std::string& name : hostNames) {
+                const std::string childPath = resolved.empty() || resolved == "/" ? ("/" + name) : (resolved + "/" + name);
+                SceFiosStat archiveEntry{};
+                if (!Fios::ArchiveStatPath(childPath, archiveEntry) && seen.insert(name).second) {
+                    directory->names.push_back(name);
+                }
+            }
         }
         const std::uint64_t required = RequiredBytes(directory->names);
         completion.result = static_cast<std::int64_t>(required);

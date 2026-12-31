@@ -2,11 +2,11 @@ enable_language(C)
 
 set(LIBATRAC9_DIR ${CMAKE_SOURCE_DIR}/3rdparty/LibAtrac9/C/src)
 set(LIBATRAC9_PATCHED_DIR ${CMAKE_CURRENT_BINARY_DIR}/atrac9)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LIBATRAC9_DIR}/unpack.c ${LIBATRAC9_DIR}/bit_reader.c ${LIBATRAC9_DIR}/decinit.c ${LIBATRAC9_DIR}/utility.c)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LIBATRAC9_DIR}/unpack.c ${LIBATRAC9_DIR}/bit_reader.c ${LIBATRAC9_DIR}/decinit.c ${LIBATRAC9_DIR}/utility.c ${LIBATRAC9_DIR}/bit_allocation.c)
 include(${CMAKE_CURRENT_SOURCE_DIR}/PatchLibAtrac9.cmake)
 add_library(atrac9 STATIC EXCLUDE_FROM_ALL
         ${LIBATRAC9_DIR}/band_extension.c
-        ${LIBATRAC9_DIR}/bit_allocation.c
+        ${LIBATRAC9_PATCHED_DIR}/bit_allocation.c
         ${LIBATRAC9_PATCHED_DIR}/bit_reader.c
         ${LIBATRAC9_PATCHED_DIR}/decinit.c
         ${LIBATRAC9_DIR}/decoder.c
@@ -63,6 +63,15 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME atrac9_config_data COMMAND atrac9_config_data_tests)
 
+    add_test_executable(atrac9_fine_precision_tests tests/Atrac9FinePrecision.c)
+    configure_host_test_executable(atrac9_fine_precision_tests)
+    target_include_directories(atrac9_fine_precision_tests PRIVATE ${LIBATRAC9_DIR})
+    target_link_libraries(atrac9_fine_precision_tests PRIVATE atrac9)
+    if(NOT WIN32)
+        target_link_libraries(atrac9_fine_precision_tests PRIVATE m)
+    endif()
+    add_test(NAME atrac9_fine_precision COMMAND atrac9_fine_precision_tests)
+
     add_test_executable(guest_ajm_tests ${LIBS_INCLUDE_DIR}/tests/GuestAjm.cpp)
     target_include_directories(guest_ajm_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_ajm_tests PRIVATE libSceAjm.native libc opus ${CMAKE_DL_LIBS})
@@ -100,6 +109,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_ajm_initialize_context_pointer_tests PRIVATE libSceAjm.native libc ${CMAKE_DL_LIBS})
     configure_windows_unwind(guest_ajm_initialize_context_pointer_tests)
     add_test(NAME guest_ajm_initialize_context_pointer COMMAND guest_ajm_initialize_context_pointer_tests)
+    add_test_executable(guest_ajm_instance_create_tests ${LIBS_INCLUDE_DIR}/tests/GuestAjmInstanceCreate.cpp)
+    target_include_directories(guest_ajm_instance_create_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_ajm_instance_create_tests PRIVATE libSceAjm.native libc)
+    configure_windows_unwind(guest_ajm_instance_create_tests)
+    add_test(NAME guest_ajm_instance_create COMMAND guest_ajm_instance_create_tests)
     add_test_executable(guest_ajm_wvorbis_header_pointer_tests ${LIBS_INCLUDE_DIR}/tests/GuestAjmWVorbisHeaderPacketPointers.cpp)
     target_include_directories(guest_ajm_wvorbis_header_pointer_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_ajm_wvorbis_header_pointer_tests PRIVATE libSceAjm.native libc)
@@ -113,7 +127,7 @@ if(BUILD_TESTING)
         add_test(NAME guest_ajm_teardown COMMAND guest_ajm_teardown_tests $<TARGET_FILE:libSceAjm.native>)
     endif()
     if(WIN32)
-        set_tests_properties(guest_ajm guest_ajm_aac_multichannel guest_ajm_vibration guest_ajm_wvorbis guest_ajm_wvorbis_setup_packet guest_ajm_driver_queries guest_ajm_initialize_context_pointer guest_ajm_wvorbis_header_pointer PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_ajm guest_ajm_aac_multichannel guest_ajm_vibration guest_ajm_wvorbis guest_ajm_wvorbis_setup_packet guest_ajm_driver_queries guest_ajm_initialize_context_pointer guest_ajm_instance_create guest_ajm_wvorbis_header_pointer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAjm.native>")
     endif()
 
